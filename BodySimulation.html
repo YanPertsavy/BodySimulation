@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<title>Три тела</title>
+<style>
+:root { color-scheme: light dark; } 
+html, body { height: 100%; margin: 0; }
+body {
+  display: flex;
+  flex-direction: column;         
+  font: 15px system-ui, sans-serif;
+  background: Canvas;
+  color: CanvasText;
+}
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  align-items: center;
+  padding: 10px 14px;
+}
+canvas {
+  flex: 1;                             
+  min-height: 0;
+  width: 100%;
+  display: block;
+  cursor: crosshair;
+}
+</style>
+
+<div class="bar">
+  <button id="pause-button">Пауза</button>
+  <button id="reset-button">Сброс</button>
+  <label>Масса нового тела
+    <input id="mass-slider" type="range" min="0.2" max="5" step="0.1" value="1">
+  </label>
+  <span id="hint"></span>
+</div>
+<canvas id="canvas"></canvas>
+
+<script>
+
+const BODY_COUNT       = 3; 
+const TIME_STEP        = 0.002; 
+const STEPS_PER_FRAME  = 12;   
+const SOFTENING        = 1e-3;
+const MAX_TRAIL_LENGTH = 500;
+const BODY_COLORS = ['hsl(25 90% 55%)', 'hsl(190 80% 45%)', 'hsl(320 65% 55%)'];
+
+const drawingArea = document.getElementById('canvas');
+const drawingContext = drawingArea.getContext('2d');
+const pauseButton   = document.getElementById('pause-button');
+const resetButton   = document.getElementById('reset-button');
+const massSlider    = document.getElementById('mass-slider');
+const hintElement   = document.getElementById('hint');
+
+let bodies = [];
+
+let bodyBeingPlaced = null;
+
+let isPaused = false;
+
+
+let areaWidth;
+let areaHeight;
+let pixelsPerUnit;
+
+
+updateAreaSize();
+window.addEventListener('resize', updateAreaSize);
+
+drawingArea.addEventListener('pointerdown', handlePointerDown);
+drawingArea.addEventListener('pointermove', handlePointerMove);
+drawingArea.addEventListener('pointerup', handlePointerUp);
+
+pauseButton.addEventListener('click', handlePauseButtonClick);
+resetButton.addEventListener('click', handleResetButtonClick);
+
+animationLoop();
+
+
+
+function updateAreaSize() {
+  const devicePixelRatioValue = window.devicePixelRatio || 1;
+  areaWidth = drawingArea.clientWidth;
+  areaHeight = drawingArea.clientHeight;
+  pixelsPerUnit = Math.min(areaWidth, areaHeight) / 4;
+
+  drawingArea.width = areaWidth * devicePixelRatioValue;
+  drawingArea.height = areaHeight * devicePixelRatioValue;
+  drawingContext.setTransform(devicePixelRatioValue, 0, 0, devicePixelRatioValue, 0, 0);
+}
+
+
+function screenToWorld(pointerEvent) {
+  return {
+    positionX: (pointerEvent.offsetX - areaWidth / 2) / pixelsPerUnit,
+    positionY: (pointerEvent.offsetY - areaHeight / 2) / pixelsPerUnit,
+  };
+}
+
+function worldToScreenX(positionX) {
+  return areaWidth / 2 + positionX * pixelsPerUnit;
+}
+
+function worldToScreenY(positionY) {
+  return areaHeight / 2 + positionY * pixelsPerUnit;
+}
+
+
+function handlePointerDown(pointerEvent) {
+  if (bodies.length >= BODY_COUNT) return;
+  drawingArea.setPointerCapture(pointerEvent.pointerId);
+  const worldPoint = screenToWorld(pointerEvent);
+  bodyBeingPlaced = {
+    startPositionX: worldPoint.positionX,
+    startPositionY: worldPoint.positionY,
+    currentPositionX: worldPoint.positionX,
+    currentPositionY: worldPoint.positionY,
+  };
+}
+
+function handlePointerMove(pointerEvent) {
+  if (!bodyBeingPlaced) return;
+  const worldPoint = screenToWorld(pointerEvent);
+  bodyBeingPlaced.currentPositionX = worldPoint.positionX;
+  bodyBeingPlaced.currentPositionY = worldPoint.positionY;
+}
+
+function handlePointerUp() {
+  if (!bodyBeingPlaced) return;
+
+  bodies.push({
+    positionX: bodyBeingPlaced.startPositionX,
+    positionY: bodyBeingPlaced.startPositionY,
+    velocityX: bodyBeingPlaced.currentPositionX - bodyBeingPlaced.startPositionX,
+    velocityY: bodyBeingPlaced.currentPositionY - bodyBeingPlaced.startPositionY,
+    accelerationX: 0,
+    accelerationY: 0,
+    mass: Number(massSlider.value),
+    trail: [],
+  });
+  bodyBeingPlaced = null;
+
+  if (bodies.length === BODY_COUNT) {
+    moveToCenterOfMassFrame();
+  }
+}
+
+
+function handlePauseButtonClick() {
+  isPaused = !isPaused;
+  pauseButton.textContent = isPaused ? 'Продолжить' : 'Пауза';
+}
+
+function handleResetButtonClick() {
+  bodies = [];
+  bodyBeingPlaced = null;
+}
+
+
+function moveToCenterOfMassFrame() {
+  const totalMass = bodies.reduce((accumulatedSum, body) => accumulatedSum + body.mass, 0);
+
+  function subtractWeightedMean(propertyName) {
+    const weightedMean = bodies.reduce(
+      (accumulatedSum, body) => accumulatedSum + body.mass * body[propertyName], 0
+    ) / totalMass;
+
+    for (const body of bodies) {
+      body[propertyName] -= weightedMean;
+    }
+  }
+
+  subtractWeightedMean('positionX');
+  subtractWeightedMean('positionY');
+  subtractWeightedMean('velocityX');
+  subtractWeightedMean('velocityY');
+}
+
+
+
+function computeAccelerations() {
+  for (const bodyA of bodies) {
+    bodyA.accelerationX = 0;
+    bodyA.accelerationY = 0;
+    
+    for (const bodyB of bodies) {
+      if (bodyA === bodyB) continue;
+      const deltaX = bodyB.positionX - bodyA.positionX;
+      const deltaY = bodyB.positionY - bodyA.positionY;
+      const distanceSquared = deltaX * deltaX + deltaY * deltaY + SOFTENING;
+      const distanceCubed = distanceSquared * Math.sqrt(distanceSquared);
+      const accelerationFactor = bodyB.mass / distanceCubed;
+
+      bodyA.accelerationX += deltaX * accelerationFactor;
+      bodyA.accelerationY += deltaY * accelerationFactor;
+    }
+  }
+}
+
+
+function stepPhysics(timeStepSize) {
+  computeAccelerations();
+  for (const body of bodies) {
+    body.velocityX += body.accelerationX * timeStepSize / 2;
+    body.velocityY += body.accelerationY * timeStepSize / 2;
+    body.positionX += body.velocityX * timeStepSize;
+    body.positionY += body.velocityY * timeStepSize;
+  }
+
+  computeAccelerations();
+  for (const body of bodies) {
+    body.velocityX += body.accelerationX * timeStepSize / 2;
+    body.velocityY += body.accelerationY * timeStepSize / 2;
+  }
+}
+
+function recordTrails() {
+  for (const body of bodies) {
+    body.trail.push([body.positionX, body.positionY]);
+    if (body.trail.length > MAX_TRAIL_LENGTH) {
+      body.trail.shift();
+    }
+  }
+}
+
+
+function bodyRadius(mass) {
+  return 5 + 4 * Math.cbrt(mass);
+}
+
+function drawBody(positionX, positionY, mass, color) {
+  drawingContext.fillStyle = color;
+  drawingContext.beginPath();
+  drawingContext.arc(worldToScreenX(positionX), worldToScreenY(positionY), bodyRadius(mass), 0, 2 * Math.PI);
+  drawingContext.fill();
+}
+
+function drawTrail(trail, color) {
+  if (trail.length === 0) return;
+  drawingContext.strokeStyle = color;
+  drawingContext.lineWidth = 1.5;
+  drawingContext.beginPath();
+  drawingContext.moveTo(worldToScreenX(trail[0][0]), worldToScreenY(trail[0][1]));
+  for (let trailPointIndex = 1; trailPointIndex < trail.length; trailPointIndex++) {
+    drawingContext.lineTo(
+      worldToScreenX(trail[trailPointIndex][0]),
+      worldToScreenY(trail[trailPointIndex][1])
+    );
+  }
+  drawingContext.stroke();
+}
+
+function drawBodyBeingPlaced() {
+  const color = BODY_COLORS[bodies.length];
+  drawBody(bodyBeingPlaced.startPositionX, bodyBeingPlaced.startPositionY, Number(massSlider.value), color);
+
+  drawingContext.strokeStyle = color;
+  drawingContext.lineWidth = 1.5;
+  drawingContext.beginPath();
+  drawingContext.moveTo(
+    worldToScreenX(bodyBeingPlaced.startPositionX),
+    worldToScreenY(bodyBeingPlaced.startPositionY)
+  );
+  drawingContext.lineTo(
+    worldToScreenX(bodyBeingPlaced.currentPositionX),
+    worldToScreenY(bodyBeingPlaced.currentPositionY)
+  );
+  drawingContext.stroke();
+}
+
+function draw() {
+  drawingContext.clearRect(0, 0, areaWidth, areaHeight);
+
+  bodies.forEach((body, bodyIndex) => {
+    drawTrail(body.trail, BODY_COLORS[bodyIndex]);
+    drawBody(body.positionX, body.positionY, body.mass, BODY_COLORS[bodyIndex]);
+  });
+
+  if (bodyBeingPlaced) {
+    drawBodyBeingPlaced();
+  }
+}
+
+function updateHint(isSimulationRunning) {
+  hintElement.textContent = isSimulationRunning
+    ? ''
+    : `Тело ${bodies.length + 1} из ${BODY_COUNT}: кликните и потяните, чтобы задать скорость`;
+}
+
+function animationLoop() {
+  const isSimulationRunning = bodies.length === BODY_COUNT;
+
+  if (isSimulationRunning && !isPaused) {
+    for (let stepIndex = 0; stepIndex < STEPS_PER_FRAME; stepIndex++) {
+      stepPhysics(TIME_STEP);
+    }
+    recordTrails();
+  }
+
+  draw();
+  updateHint(isSimulationRunning);
+  requestAnimationFrame(animationLoop);
+}
+</script>
+</html>
